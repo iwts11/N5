@@ -2286,4 +2286,4 @@ async def on_ready():
 if __name__ == "__main__":
     if not TOKEN:
         raise RuntimeError("Thiếu DISCORD_TOKEN trong Environment Variables.")
-    bot.run(TOKEN) 
+    bot.run(TOKEN)
