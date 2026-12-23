@@ -54,12 +54,17 @@ LLAUDON_CHANNEL_ID = 1541782500760879214
 BOOST_CHANNEL_ID = 1564211846758793266
 
 ALLOWED_LLAUDON_MESSAGES = {"llaudon", "Llaudon"}
-LOG_MENTION = "<@1356498767788118099>"
+LOG_MENTION = "<@1129693551584882771>"
 LONG_MESSAGE_LOG_MENTION = (
-    "<@1356498767788118099> "
+    "<@1129693551584882771> "
     "<@&1534905534522724614> "
     "<@&1505079149113511987>"
 )
+
+# Role không bị mute khi chat quá giới hạn từ
+LONG_MESSAGE_EXEMPT_ROLE_ID = 1555969791695519855
+# Lần mute đầu (phút), các lần sau gấp đôi lần trước
+LONG_MESSAGE_BASE_MUTE_MINUTES = 5
 
 # Ảnh GIF Doro hiển thị ở phần hình lớn của thông báo boost
 BOOST_GIF_URL = (
@@ -203,7 +208,36 @@ def get_exempt_role_ids(guild_id: int) -> set[int]:
 
 def member_has_exempt_role(member: discord.Member) -> bool:
     exempt_ids = get_exempt_role_ids(member.guild.id)
+    exempt_ids.add(LONG_MESSAGE_EXEMPT_ROLE_ID)
     return any(role.id in exempt_ids for role in member.roles)
+
+# =========================================================
+# DATABASE: SỐ LẦN MUTE VÌ TIN DÀI
+# =========================================================
+
+db.execute("""
+CREATE TABLE IF NOT EXISTS long_mutes (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+)
+""")
+db.commit()
+
+def get_long_mute_count(guild_id: int, user_id: int) -> int:
+    row = db.execute(
+        "SELECT count FROM long_mutes WHERE guild_id = ? AND user_id = ?",
+        (guild_id, user_id),
+    ).fetchone()
+    return row[0] if row else 0
+
+def set_long_mute_count(guild_id: int, user_id: int, count: int) -> None:
+    db.execute(
+        "INSERT OR REPLACE INTO long_mutes (guild_id, user_id, count) VALUES (?, ?, ?)",
+        (guild_id, user_id, count),
+    )
+    db.commit()
 
 # =========================================================
 # DATABASE: THỐNG KÊ TIN NHẮN
@@ -1338,13 +1372,7 @@ async def list_exempt_roles(interaction: discord.Interaction):
         )
         return
 
-    role_ids = sorted(get_exempt_role_ids(guild.id))
-    if not role_ids:
-        await interaction.response.send_message(
-            "Hiện chưa có role nào được miễn giới hạn số từ.",
-            ephemeral=True,
-        )
-        return
+    role_ids = sorted(get_exempt_role_ids(guild.id) | {LONG_MESSAGE_EXEMPT_ROLE_ID})
 
     lines = []
     for role_id in role_ids:
@@ -1533,16 +1561,23 @@ async def reset_violation(
     """Đặt lại số lần vi phạm của một thành viên."""
     previous_count = violations.pop(str(member.id), 0)
     save_data()
+    previous_long = get_long_mute_count(context.guild.id, member.id)
+    db.execute(
+        "DELETE FROM long_mutes WHERE guild_id = ? AND user_id = ?",
+        (context.guild.id, member.id),
+    )
+    db.commit()
     await log_admin_action(
         context,
         "!reset_violation",
-        f"Đã reset {member.mention}; số lần trước đó: `{previous_count}`.",
+        f"Đã reset {member.mention}; số lần trước đó: ID phòng `{previous_count}`, "
+        f"tin dài `{previous_long}`.",
     )
 
-    if previous_count:
+    if previous_count or previous_long:
         await context.send(
-            f"Đã reset số lần vi phạm của {member.mention} "
-            f"(từ {previous_count} về 0)."
+            f"Đã reset số lần vi phạm của {member.mention} về 0 "
+            f"(ID phòng: {previous_count}, tin dài: {previous_long})."
         )
     else:
         await context.send(f"{member.mention} hiện không có lịch sử vi phạm.")
@@ -1575,9 +1610,18 @@ async def reset_all(
         )
         return
 
-    total_members = len(violations)
+    long_ids = {
+        str(row[0])
+        for row in db.execute(
+            "SELECT user_id FROM long_mutes WHERE guild_id = ?",
+            (context.guild.id,),
+        )
+    }
+    total_members = len(set(violations) | long_ids)
     violations.clear()
     save_data()
+    db.execute("DELETE FROM long_mutes WHERE guild_id = ?", (context.guild.id,))
+    db.commit()
     await log_admin_action(
         context,
         "!reset_all",
@@ -1766,7 +1810,7 @@ async def handle_long_message(
     message: discord.Message,
     effective_length: int,
 ) -> None:
-    """Xóa, timeout và ghi log tin nhắn vượt quá giới hạn số từ."""
+    """Xóa, timeout (gấp đôi mỗi lần) và ghi log tin nhắn vượt quá giới hạn số từ."""
     try:
         await message.delete()
     except discord.Forbidden:
@@ -1774,18 +1818,30 @@ async def handle_long_message(
     except discord.NotFound:
         pass
 
+    # Lần 1: 5 phút, lần 2: 10, lần 3: 20... tối đa 28 ngày.
+    count = get_long_mute_count(message.guild.id, message.author.id) + 1
+    mute_minutes = min(
+        LONG_MESSAGE_BASE_MUTE_MINUTES * 2 ** (count - 1),
+        MAX_TIMEOUT_MINUTES,
+    )
+    action_text = f"Timeout {mute_minutes} phút (lần {count}) & xóa tin nhắn"
+
     try:
         await message.author.timeout(
-            timedelta(minutes=5),
+            timedelta(minutes=mute_minutes),
             reason="Gửi tin nhắn vượt quá 80 từ",
         )
+        # Chỉ tính lần vi phạm khi mute thành công.
+        set_long_mute_count(message.guild.id, message.author.id, count)
     except discord.Forbidden:
+        action_text = "Mute thất bại (bot thiếu quyền)"
         logger.error(
             "Không thể timeout %s vì tin nhắn dài. "
             "Kiểm tra quyền Moderate Members và role của bot.",
             message.author,
         )
     except discord.HTTPException as error:
+        action_text = "Mute thất bại (lỗi Discord)"
         logger.error("Lỗi timeout tin nhắn dài: %s", error)
 
     try:
@@ -1813,7 +1869,7 @@ async def handle_long_message(
     embed.add_field(name="Kênh", value=message.channel.mention, inline=True)
     embed.add_field(
         name="Xử lý",
-        value="Timeout 5 phút & xóa tin nhắn",
+        value=action_text,
         inline=False,
     )
     embed.add_field(
